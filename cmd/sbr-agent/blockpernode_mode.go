@@ -193,6 +193,8 @@ func runBlockPerNodeMode(
 			<-wdDone
 		}()
 	}
+	var healthySince atomic.Int64
+	bootUnitNodeUID := setupBlockPerNodeBootUnit(ctx, observationClient, nodeName, journal, detectOnly, log)
 	rebootManager, committed := startBlockPerNodeRebootManager(
 		ctx, journal, observationClient, nodeName, configName, namespace,
 		detectOnly, rebootMethod, wdCancel, log)
@@ -263,6 +265,10 @@ func runBlockPerNodeMode(
 		if rebootManager != nil {
 			go runBlockPerNodeRebootLoop(ctx, rebootManager, apiChecker, probe, maxFailures, interval, log)
 		}
+		go trackBlockPerNodeHealth(ctx, probe, rebootManager,
+			*autonomousRebootRecoveryPeriodFlag, interval, &healthySince)
+		startBlockPerNodeRejoin(ctx, observationClient, nodeName, configName, namespace,
+			journal, bootUnitNodeUID, &healthySince, log)
 		<-ctx.Done()
 		<-probeDone
 		// Do not close the device here. A kernel read/write may still be
@@ -373,6 +379,121 @@ func startBlockPerNodeRebootManager(
 		log.Error(err, "Cannot load the BlockPerNode reboot journal")
 	}
 	return manager, committed
+}
+
+// setupBlockPerNodeBootUnit installs and gates the pre-kubelet unit in
+// BlockPerNode mode. It runs after the host lock and journal are established.
+func setupBlockPerNodeBootUnit(
+	ctx context.Context,
+	c client.Client,
+	nodeName string,
+	journal *bootunit.Journal,
+	detectOnly bool,
+	log logr.Logger,
+) string {
+	if c == nil || !*bootUnitEnabled {
+		return ""
+	}
+	setupCtx, cancel := context.WithTimeout(ctx, bootUnitSetupTimeout)
+	defer cancel()
+	nodeUID, err := maybeSetupBootUnit(setupCtx, c, nodeName, journal,
+		detectOnly, *bootUnitEnabled, *bootUnitTimeoutFlag)
+	if err != nil {
+		log.Error(err, "BlockPerNode boot unit setup failed; continuing with degraded rejoin protection")
+		return ""
+	}
+	return nodeUID
+}
+
+// startBlockPerNodeRejoin starts the release loop that uncordons a
+// keyed boot-unit cordon after sustained healthy storage with no CR.
+func startBlockPerNodeRejoin(
+	ctx context.Context,
+	c client.Client,
+	nodeName, configName, namespace string,
+	journal *bootunit.Journal,
+	fallbackNodeUID string,
+	healthySince *atomic.Int64,
+	log logr.Logger,
+) {
+	if c == nil || !*bootUnitEnabled {
+		return
+	}
+	nodeUID, _ := blockPerNodeIdentity(ctx, c, nodeName, configName, namespace, log)
+	if nodeUID == "" {
+		nodeUID = fallbackNodeUID
+	}
+	var armingClearer blockpernode.ArmingClearer
+	if journal != nil {
+		armingClearer = journal
+	}
+	releaser := &blockpernode.RejoinReleaser{
+		Client: c, NodeName: nodeName, NodeUID: nodeUID,
+		Journal: armingClearer, RecoveryPeriod: *autonomousRebootRecoveryPeriodFlag,
+		HealthyFor: func() (time.Duration, bool) {
+			since := healthySince.Load()
+			if since == 0 {
+				return 0, false
+			}
+			return time.Since(time.Unix(0, since)), true
+		},
+		Log: log,
+	}
+	go runBlockPerNodeRejoinLoop(ctx, releaser, log)
+}
+
+// trackBlockPerNodeHealth maintains the sustained-health clock and clears
+// the reset-budget epoch after the configured recovery period.
+func trackBlockPerNodeHealth(
+	ctx context.Context,
+	probe *blockpernode.Probe,
+	manager *blockpernode.RebootManager,
+	recoveryPeriod time.Duration,
+	interval time.Duration,
+	healthySince *atomic.Int64,
+) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !probe.Status().Healthy {
+				healthySince.Store(0)
+				continue
+			}
+			if healthySince.Load() == 0 {
+				healthySince.Store(time.Now().UnixNano())
+			}
+			if manager != nil {
+				manager.ObserveHealthySince(time.Unix(0, healthySince.Load()), time.Now(), recoveryPeriod)
+			}
+		}
+	}
+}
+
+// runBlockPerNodeRejoinLoop releases the boot unit's keyed cordon after
+// sustained healthy storage when no remediation CR claimed the Node.
+func runBlockPerNodeRejoinLoop(ctx context.Context, releaser *blockpernode.RejoinReleaser, log logr.Logger) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			released, err := releaser.Release(ctx)
+			if err != nil {
+				log.Error(err, "Cannot evaluate the BlockPerNode rejoin-cordon release; retrying")
+				continue
+			}
+			if released {
+				log.Info("Released the boot unit's cordon after a healthy rejoin with no remediation CR")
+				return
+			}
+		}
+	}
 }
 
 // blockPerNodeIdentity binds the journal budget and decision to the Node and

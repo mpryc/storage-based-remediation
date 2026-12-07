@@ -196,6 +196,14 @@ func (m *RebootManager) commitLatch(reason string, triggerReboot bool) {
 
 func (m *RebootManager) Committed() bool { return m.committed }
 
+// ObserveHealthySince lets the recovery clock clear the outage epoch after
+// storage stays healthy for the configured recovery period.
+func (m *RebootManager) ObserveHealthySince(since, now time.Time, recovery time.Duration) {
+	if m.ledger != nil {
+		m.ledger.ObserveHealthySince(since, now, recovery)
+	}
+}
+
 func (m *RebootManager) bootID() string {
 	if m.BootID == nil {
 		return ""
