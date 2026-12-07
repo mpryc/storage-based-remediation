@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -27,6 +29,7 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/internal/apihealth"
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
 	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
+	"github.com/medik8s/storage-based-remediation/v5/internal/budget"
 	"github.com/medik8s/storage-based-remediation/v5/internal/controller"
 	"github.com/medik8s/storage-based-remediation/v5/internal/hostlock"
 	"github.com/medik8s/storage-based-remediation/v5/internal/mocks"
@@ -128,6 +131,7 @@ func runBlockPerNodeMode(
 	interval, timeout time.Duration,
 	maxFailures int,
 	detectOnly bool,
+	rebootMethod string,
 	journal *bootunit.Journal,
 	log logr.Logger,
 ) error {
@@ -189,6 +193,9 @@ func runBlockPerNodeMode(
 			<-wdDone
 		}()
 	}
+	rebootManager, committed := startBlockPerNodeRebootManager(
+		ctx, journal, observationClient, nodeName, configName, namespace,
+		detectOnly, rebootMethod, wdCancel, log)
 
 	producer := sbdprotocol.Producer{
 		BootID:      readBootID(),
@@ -241,7 +248,7 @@ func runBlockPerNodeMode(
 		}()
 		if observationClient != nil {
 			go runAgentObservationLoop(ctx, observationClient, nodeName,
-				producer, interval, maxFailures, probe, log)
+				producer, interval, maxFailures, probe, committed.Load, log)
 		}
 		if apiChecker != nil {
 			go apiChecker.Run(ctx, interval,
@@ -252,6 +259,9 @@ func runBlockPerNodeMode(
 						"combinedOutage", status.CombinedOutage,
 						"apiUnavailableFor", status.APIUnavailableFor.String())
 				})
+		}
+		if rebootManager != nil {
+			go runBlockPerNodeRebootLoop(ctx, rebootManager, apiChecker, probe, maxFailures, interval, log)
 		}
 		<-ctx.Done()
 		<-probeDone
@@ -325,6 +335,145 @@ func startBlockPerNodeWatchdog(
 	return wd, cancel, done
 }
 
+// startBlockPerNodeRebootManager loads the journal budget and any reboot
+// decision for this boot. The returned committed flag is shared with the
+// condition writer so a committed boot never clears the condition.
+func startBlockPerNodeRebootManager(
+	ctx context.Context,
+	journal *bootunit.Journal,
+	c client.Client,
+	nodeName, configName, namespace string,
+	detectOnly bool,
+	rebootMethod string,
+	wdCancel context.CancelFunc,
+	log logr.Logger,
+) (*blockpernode.RebootManager, *atomic.Bool) {
+	committed := &atomic.Bool{}
+	if journal == nil {
+		return nil, committed
+	}
+	nodeUID, configUID := blockPerNodeIdentity(ctx, c, nodeName, configName, namespace, log)
+	manager := &blockpernode.RebootManager{
+		Journal: journal, NodeUID: nodeUID, ConfigUID: configUID,
+		BootID:      func() string { return readBootID().String() },
+		Log:         log,
+		DetectOnly:  detectOnly || rebootMethod == RebootMethodNone,
+		NewIncident: bootunit.NewIncidentID,
+		NewEpoch:    budget.NewLocalEpochID,
+		CreateFlag:  bootunit.CreateArmingFlag,
+		StopFeeding: func() {
+			if wdCancel != nil {
+				wdCancel()
+			}
+		},
+		OnCommitted: func() { committed.Store(true) },
+		Reboot:      func(reason string) { rebootBlockPerNode(rebootMethod, reason, log) },
+	}
+	if err := manager.Load(ctx); err != nil {
+		log.Error(err, "Cannot load the BlockPerNode reboot journal")
+	}
+	return manager, committed
+}
+
+// blockPerNodeIdentity binds the journal budget and decision to the Node and
+// configuration that own this agent. Empty values are treated as unbound by
+// the budget, never as another identity.
+func blockPerNodeIdentity(
+	ctx context.Context,
+	c client.Client,
+	nodeName, configName, namespace string,
+	log logr.Logger,
+) (nodeUID, configUID string) {
+	if c == nil {
+		return "", ""
+	}
+	node := &corev1.Node{}
+	if err := c.Get(ctx, client.ObjectKey{Name: nodeName}, node); err != nil {
+		log.V(1).Info("Cannot read own Node UID; the reset budget will be unbound", "error", err.Error())
+	} else {
+		nodeUID = string(node.UID)
+	}
+	if configName == "" || namespace == "" {
+		return nodeUID, ""
+	}
+	config := &v1alpha1.StorageBasedRemediationConfig{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: configName}, config); err != nil {
+		log.V(1).Info("Cannot read SBR configuration UID; the reset budget will be unbound", "error", err.Error())
+		return nodeUID, ""
+	}
+	return nodeUID, string(config.UID)
+}
+
+// runBlockPerNodeRebootLoop evaluates the reset decision table on the probe
+// and API clocks. It never restarts feeding after a commitment.
+func runBlockPerNodeRebootLoop(
+	ctx context.Context,
+	manager *blockpernode.RebootManager,
+	apiChecker *apihealth.Checker,
+	probe *blockpernode.Probe,
+	maxFailures int,
+	interval time.Duration,
+	log logr.Logger,
+) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		var apiUnavailable, combined bool
+		if apiChecker != nil {
+			status := apiChecker.Snapshot()
+			apiUnavailable = status.Result == apihealth.Unavailable
+			combined = status.CombinedOutage
+		}
+		storageUnhealthy := probe.Status().Failures >= maxFailures
+		switch manager.Decide(storageUnhealthy, apiUnavailable, combined) {
+		case blockpernode.DecisionReset:
+			if err := manager.Commit(ctx, "combined storage and API outage"); err != nil {
+				log.Error(err, "Cannot commit the BlockPerNode autonomous reset")
+			}
+		case blockpernode.DecisionReport:
+			log.V(1).Info("BlockPerNode autonomous reset is not permitted",
+				"reason", manager.ExhaustedReason(),
+				"storageUnhealthy", storageUnhealthy, "apiUnavailable", apiUnavailable)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// rebootBlockPerNode executes the configured reset after the decision is
+// durable.
+func rebootBlockPerNode(method, reason string, log logr.Logger) {
+	switch method {
+	case RebootMethodNone:
+		log.Error(nil, "BlockPerNode reset disabled by reboot method none", "reason", reason)
+		return
+	case RebootMethodSystemctlReboot:
+		commands := []string{
+			"systemctl reboot --force --force",
+			"nsenter -m/proc/1/ns/mnt -- systemctl reboot --force --force",
+			"reboot -f",
+			"nsenter -m/proc/1/ns/mnt -- reboot -f",
+			"sh -c 'echo b > /proc/sysrq-trigger'",
+		}
+		for i, command := range commands {
+			log.Error(nil, "Attempting BlockPerNode reboot", "method", i+1, "command", command)
+			parts := strings.Fields(command)
+			if strings.HasPrefix(command, "sh -c ") {
+				parts = []string{"sh", "-c", "echo b > /proc/sysrq-trigger"}
+			}
+			if err := exec.Command(parts[0], parts[1:]...).Run(); err == nil {
+				return
+			}
+		}
+		panic(fmt.Sprintf("BlockPerNode self-fencing reboot failed: %s", reason))
+	default:
+		panic(fmt.Sprintf("BlockPerNode self-fencing: %s", reason))
+	}
+}
+
 // runAgentObservationLoop publishes the local storage condition independently
 // of probe I/O, journal writes and watchdog feeds. A failed API call is
 // retried on the next tick; it never cancels the probe or the watchdog.
@@ -336,6 +485,7 @@ func runAgentObservationLoop(
 	interval time.Duration,
 	maxFailures int,
 	probe *blockpernode.Probe,
+	rebootCommitted func() bool,
 	log logr.Logger,
 ) {
 	writer, err := blockpernode.NewAgentObservationWriter(
@@ -343,6 +493,9 @@ func runAgentObservationLoop(
 	if err != nil {
 		log.Error(err, "Cannot start BlockPerNode storage condition writer")
 		return
+	}
+	if rebootCommitted != nil {
+		writer.RebootCommitted = rebootCommitted
 	}
 	publish := func() {
 		if err := writer.Publish(ctx, probe.Status); err != nil && ctx.Err() == nil {

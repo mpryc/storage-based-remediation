@@ -3259,6 +3259,7 @@ func main() {
 			*ioTimeout,
 			*maxConsecutiveFailuresFlag,
 			*detectOnlyMode,
+			rebootMethodValue,
 			nil,
 			logger,
 		)
