@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -16,12 +17,14 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/agent"
+	"github.com/medik8s/storage-based-remediation/v5/internal/apihealth"
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockpernode"
 	"github.com/medik8s/storage-based-remediation/v5/internal/bootunit"
 	"github.com/medik8s/storage-based-remediation/v5/internal/controller"
@@ -168,6 +171,10 @@ func runBlockPerNodeMode(
 	if err != nil {
 		log.Error(err, "Cannot create BlockPerNode observation client; the storage condition will not be published")
 	}
+	var apiChecker *apihealth.Checker
+	if observationClient != nil {
+		apiChecker = apihealth.New(newBlockPerNodeAPIProbe(observationClient, nodeName), timeout, *totalOutageGracePeriodFlag)
+	}
 	wd, wdCancel, wdDone := startBlockPerNodeWatchdog(ctx, watchdogPath, detectOnly, *watchdogTestOnly, log)
 	if wd != nil {
 		defer func() {
@@ -235,6 +242,16 @@ func runBlockPerNodeMode(
 		if observationClient != nil {
 			go runAgentObservationLoop(ctx, observationClient, nodeName,
 				producer, interval, maxFailures, probe, log)
+		}
+		if apiChecker != nil {
+			go apiChecker.Run(ctx, interval,
+				func() bool { return probe.Status().Failures >= maxFailures },
+				func(status apihealth.Status) {
+					log.Info("BlockPerNode API reachability changed",
+						"result", status.Result, "reason", status.Reason,
+						"combinedOutage", status.CombinedOutage,
+						"apiUnavailableFor", status.APIUnavailableFor.String())
+				})
 		}
 		<-ctx.Done()
 		<-probeDone
@@ -357,6 +374,32 @@ func blockPerNodePetInterval(timeout time.Duration) (time.Duration, error) {
 		petInterval = agent.MinPetInterval
 	}
 	return petInterval, nil
+}
+
+// newBlockPerNodeAPIProbe performs an uncached live Node read and verifies
+// that the response still describes this process's Node.
+func newBlockPerNodeAPIProbe(c client.Client, nodeName string) func(context.Context) error {
+	var mu sync.Mutex
+	var uid types.UID
+	return func(ctx context.Context) error {
+		node := &corev1.Node{}
+		if err := c.Get(ctx, client.ObjectKey{Name: nodeName}, node); err != nil {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if node.Name != nodeName {
+			return apihealth.ErrIdentityMismatch
+		}
+		if uid == "" {
+			uid = node.UID
+			return nil
+		}
+		if node.UID != uid {
+			return apihealth.ErrIdentityMismatch
+		}
+		return nil
+	}
 }
 
 func readBootID() uuid.UUID {

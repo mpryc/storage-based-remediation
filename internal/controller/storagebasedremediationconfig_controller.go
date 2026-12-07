@@ -1878,6 +1878,10 @@ func (r *StorageBasedRemediationConfigReconciler) buildSBRAgentArgs(sbrConfig *m
 	// mode or to a CRD field (design §5.4 bootUnitEnabled) needs no change
 	// here or in the agent: the flags and the host mounts in
 	// buildVolumes/buildVolumeMounts follow the getters.
+	if sbrConfig.Spec.IsBlockPerNodeMode() {
+		args = append(args, fmt.Sprintf("--%s=%s", agent.FlagTotalOutageGracePeriod,
+			sbrConfig.Spec.GetTotalOutageGracePeriod()))
+	}
 	if sbrConfig.Spec.IsJournalEnabled() {
 		args = append(args, fmt.Sprintf("--%s=true", agent.FlagJournalEnabled))
 		// The rejoin-cordon release gate: how long this node's storage must

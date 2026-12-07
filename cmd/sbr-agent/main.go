@@ -122,6 +122,9 @@ var (
 			"to the host's systemd or state directories for the unit.")
 	bootUnitTimeoutFlag = flag.Duration(agent.FlagBootUnitTimeout, 0,
 		"Positive boot-unit timeout. Required when boot-unit-enabled is true.")
+	totalOutageGracePeriodFlag = flag.Duration(agent.FlagTotalOutageGracePeriod, 60*time.Second,
+		"How long storage and API must both be unavailable before an autonomous reset is permitted")
+
 	autonomousRebootRecoveryPeriodFlag = flag.Duration(agent.FlagAutonomousRebootRecoveryPeriod, 5*time.Minute,
 		"How long this node's storage must stay healthy before the agent releases the boot "+
 			"unit's cordon when no remediation CR ever claimed the node. Set by the controller "+

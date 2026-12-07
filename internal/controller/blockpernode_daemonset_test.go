@@ -232,9 +232,10 @@ func TestBlockPerNodeAgentArgsAndEnv(t *testing.T) {
 	container := ds.Spec.Template.Spec.Containers[0]
 
 	want := map[string]bool{
-		fmt.Sprintf("--%s=true", agent.FlagBlockPerNode):                      false,
-		fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, blockpernode.ProbeDevice): false,
-		fmt.Sprintf("--%s=false", agent.FlagSBRFileLocking):                   false,
+		fmt.Sprintf("--%s=true", agent.FlagBlockPerNode):                                                  false,
+		fmt.Sprintf("--%s=%s", agent.FlagTotalOutageGracePeriod, config.Spec.GetTotalOutageGracePeriod()): false,
+		fmt.Sprintf("--%s=%s", agent.FlagSBRDevice, blockpernode.ProbeDevice):                             false,
+		fmt.Sprintf("--%s=false", agent.FlagSBRFileLocking):                                               false,
 		"--io-timeout=20s": false,
 	}
 	for _, arg := range container.Args {
@@ -321,6 +322,11 @@ func TestOtherModesUnchangedByBlockPerNodeDaemonSet(t *testing.T) {
 			for _, env := range []string{blockpernode.ProbeIntervalEnv, blockpernode.IOTimeoutEnv, blockpernode.FailuresEnv} {
 				if got := envValue(ds, env); got != "" {
 					t.Fatalf("%s gained %s=%q", tc.name, env, got)
+				}
+			}
+			for _, arg := range ds.Spec.Template.Spec.Containers[0].Args {
+				if strings.HasPrefix(arg, "--"+agent.FlagTotalOutageGracePeriod+"=") {
+					t.Fatalf("%s gained %s", tc.name, arg)
 				}
 			}
 			ioArg := "--io-timeout=" + agent.IoTimeout.String()

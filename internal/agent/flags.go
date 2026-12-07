@@ -83,6 +83,10 @@ const (
 	FlagBootUnitEnabled = "boot-unit-enabled"
 	FlagBootUnitTimeout = "boot-unit-timeout"
 
+	// FlagTotalOutageGracePeriod specifies how long storage and API must both
+	// be unavailable before an autonomous reset is permitted.
+	FlagTotalOutageGracePeriod = "total-outage-grace-period"
+
 	// FlagAutonomousRebootRecoveryPeriod specifies how long this node's storage
 	// must stay healthy before the agent releases the boot unit's cordon when
 	// no remediation CR ever claimed the node. The controller derives it from
