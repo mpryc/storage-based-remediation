@@ -207,10 +207,13 @@ jobs:
       - name: Build
         run: go build ./...
 
-      - name: Download envtest assets
+      - name: Resolve the envtest assets path
         run: |
-          make envtest
-          echo "KUBEBUILDER_ASSETS=$(./bin/setup-envtest use '1.36.x' -p path)" >> "$GITHUB_ENV"
+          VER=$(go list -m -f '{{.Version}}' sigs.k8s.io/controller-runtime | awk -F'[v.]' '{printf "release-%d.%d", $2, $3}')
+          K8S=$(go list -m -f '{{.Version}}' k8s.io/api | awk -F'[v.]' '{printf "1.%d", $3}')
+          ASSETS=$(GOFLAGS=-mod=mod go run "sigs.k8s.io/controller-runtime/tools/setup-envtest@${VER}" use "${K8S}" --bin-dir "$(pwd)/bin" -p path)
+          echo "KUBEBUILDER_ASSETS=${ASSETS}" >> "$GITHUB_ENV"
+          echo "envtest assets: ${ASSETS}" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Unit tests against the common release
         timeout-minutes: 30
