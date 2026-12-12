@@ -170,8 +170,9 @@ jobs:
           from=$(go list -m -f '{{.Version}}' github.com/medik8s/common)
           go mod edit -replace="github.com/medik8s/common=github.com/medik8s/common@${COMMON_REF}"
           echo "Re-pinned github.com/medik8s/common from ${from} to the release ${COMMON_REF}" | tee -a "$GITHUB_STEP_SUMMARY"
-          # The tree vendors its dependencies: -mod=mod lets the vendor
-          # directory be rebuilt after the replace changed.
+          # The tree vendors its dependencies: -mod=mod lets the go.sum and
+          # vendor directory be rebuilt for the re-pinned module.
+          go mod tidy
           go mod vendor
           go mod verify
 
