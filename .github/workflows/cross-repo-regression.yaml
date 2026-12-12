@@ -160,6 +160,10 @@ jobs:
           go-version-file: go.mod
 
       - name: Pin the common release over any replace
+        env:
+          # The tree vendors its dependencies: every go command in this step
+          # sees past the pre-replace vendor tree, which is rebuilt after.
+          GOFLAGS: -mod=mod
         run: |
           set -euo pipefail
           go mod edit -dropreplace=github.com/medik8s/common
@@ -168,7 +172,7 @@ jobs:
           echo "Re-pinned github.com/medik8s/common from ${from} to the release ${COMMON_REF}" | tee -a "$GITHUB_STEP_SUMMARY"
           # The tree vendors its dependencies: -mod=mod lets the vendor
           # directory be rebuilt after the replace changed.
-          GOFLAGS=-mod=mod go mod vendor
+          go mod vendor
           go mod verify
 
       - name: Build
