@@ -57,12 +57,22 @@ jobs:
   resolve-versions:
     name: cross-repo / resolve and pin versions
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     outputs:
+      common_kind: ${{ steps.resolve.outputs.common_kind }}
+      common_text: ${{ steps.resolve.outputs.common_text }}
       sbr_ref: ${{ steps.resolve.outputs.sbr_ref }}
       tools_ref: ${{ steps.resolve.outputs.tools_ref }}
       common_ref: ${{ steps.resolve.outputs.common_ref }}
+      common_kind: ${{ steps.resolve.outputs.common_kind }}
       kind_legs: ${{ steps.resolve.outputs.kind_legs }}
     steps:
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
       - name: Resolve the pinned trio
         id: resolve
         env:
@@ -94,17 +104,35 @@ jobs:
           fi
           [ -n "${TOOLS_REF}" ] || { echo "cannot resolve tools ref" >&2; exit 1; }
 
-          # common: dispatch override, else the newest release tag.
+          # common: dispatch override, else the newest release tag that
+          # actually contains the packages SBR consumes (pkg/nodestate and
+          # pkg/nodeidentity). A release that predates them cannot compile
+          # SBR at all; when no release carries them yet, test the RHWA
+          # development branch tip and surface the pending release.
           if [ -n "${DISPATCH_COMMON}" ]; then
             COMMON_REF="${DISPATCH_COMMON}"
+            COMMON_KIND="pinned"
           else
-            COMMON_REF=$(git ls-remote --tags https://github.com/medik8s/common.git 'refs/tags/v[0-9]*' \
-              | sed 's|.*refs/tags/||' | grep -v '\^{}$' | sort -V | tail -1)
+            COMMON_KIND="release"
+            COMMON_REF=""
+            for tag in $(git ls-remote --tags https://github.com/medik8s/common.git 'refs/tags/v[0-9]*' \
+              | sed 's|.*refs/tags/||' | grep -v '\^{}$' | sort -rV); do
+              if gh api "repos/medik8s/common/contents/pkg/nodestate?ref=${tag}" --silent 2>/dev/null \
+                 && gh api "repos/medik8s/common/contents/pkg/nodeidentity?ref=${tag}" --silent 2>/dev/null; then
+                COMMON_REF="${tag}"
+                break
+              fi
+            done
+            if [ -z "${COMMON_REF}" ]; then
+              COMMON_KIND="branch-tip (release pending)"
+              SHA=$(git ls-remote https://github.com/medik8s/common.git \
+                refs/heads/main-RHWA-1936-feature-branch-5.0 | awk '{print $1}')
+              [ -n "${SHA}" ] || { echo "cannot resolve common branch tip" >&2; exit 1; }
+              # Resolve the SHA to its module pseudo-version for go.mod.
+              COMMON_REF=$(go list -m "github.com/medik8s/common@${SHA}" | awk '{print $2}')
+            fi
           fi
-          case "${COMMON_REF}" in
-            v[0-9]*) ;;
-            *) echo "common ref '${COMMON_REF}' is not a release tag" >&2; exit 1 ;;
-          esac
+          [ -n "${COMMON_REF}" ] || { echo "cannot resolve common ref" >&2; exit 1; }
 
           # Kind legs: explicit dispatch choice; nightly always; PRs only when
           # the change touches the cross-repo surfaces the legs cover.
@@ -122,6 +150,7 @@ jobs:
           echo "sbr_ref=${SBR_REF}"      >> "$GITHUB_OUTPUT"
           echo "tools_ref=${TOOLS_REF}"  >> "$GITHUB_OUTPUT"
           echo "common_ref=${COMMON_REF}" >> "$GITHUB_OUTPUT"
+          echo "common_kind=${COMMON_KIND}" >> "$GITHUB_OUTPUT"
           echo "kind_legs=${KIND_LEGS}"  >> "$GITHUB_OUTPUT"
 
           {
@@ -129,7 +158,7 @@ jobs:
             echo ""
             echo "| Repository | Version under test |"
             echo "|---|---|"
-            echo "| medik8s/common release | \`${COMMON_REF}\` |"
+            echo "| medik8s/common | \`${COMMON_REF}\` (${COMMON_KIND}) |"
             echo "| ${GITHUB_REPOSITORY} | \`${SBR_REF}\` |"
             echo "| medik8s/tools | \`${TOOLS_REF}\` |"
             echo ""
@@ -145,6 +174,7 @@ jobs:
     timeout-minutes: 40
     env:
       COMMON_REF: ${{ needs.resolve-versions.outputs.common_ref }}
+      COMMON_KIND: ${{ needs.resolve-versions.outputs.common_kind }}
       SBR_REF: ${{ needs.resolve-versions.outputs.sbr_ref }}
       TOOLS_REF: ${{ needs.resolve-versions.outputs.tools_ref }}
     steps:
@@ -194,7 +224,7 @@ jobs:
           {
             echo "### Attribution"
             echo ""
-            echo "The SBR suite passed for the tree at \`${SBR_REF}\` fails against the medik8s/common release \`${COMMON_REF}\`. Check whether the common release changed a consumed contract (pkg/nodestate, pkg/nodeidentity) before treating this as an SBR defect."
+            echo "The SBR suite passed for the tree at \`${SBR_REF}\` fails against medik8s/common \`${COMMON_REF}\` (${COMMON_KIND}). Check whether the common change broke a consumed contract (pkg/nodestate, pkg/nodeidentity) before treating this as an SBR defect."
           } >> "$GITHUB_STEP_SUMMARY"
           exit 1
 
