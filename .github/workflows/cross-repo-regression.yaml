@@ -60,8 +60,6 @@ jobs:
     permissions:
       contents: read
     outputs:
-      common_kind: ${{ steps.resolve.outputs.common_kind }}
-      common_text: ${{ steps.resolve.outputs.common_text }}
       sbr_ref: ${{ steps.resolve.outputs.sbr_ref }}
       tools_ref: ${{ steps.resolve.outputs.tools_ref }}
       common_ref: ${{ steps.resolve.outputs.common_ref }}
