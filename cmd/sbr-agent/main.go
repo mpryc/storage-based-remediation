@@ -52,6 +52,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
+	"github.com/medik8s/common/pkg/watchdoginfo"
 	"github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/agent"
 	"github.com/medik8s/storage-based-remediation/v5/internal/blockdevice"
@@ -62,6 +63,7 @@ import (
 	"github.com/medik8s/storage-based-remediation/v5/internal/sbdprotocol"
 	"github.com/medik8s/storage-based-remediation/v5/internal/version"
 	"github.com/medik8s/storage-based-remediation/v5/internal/watchdog"
+	"github.com/medik8s/storage-based-remediation/v5/internal/watchdogsafety"
 )
 
 // RBAC permissions for SBR Agent
@@ -475,9 +477,15 @@ func generateFenceDevicePath(heartbeatDevicePath string) string {
 
 // SBRAgent represents the main SBR agent with self-fencing capabilities
 type SBRAgent struct {
-	recorderObject      runtime.Object
-	recorder            record.EventRecorder
-	watchdog            mocks.WatchdogInterface
+	recorderObject runtime.Object
+	recorder       record.EventRecorder
+	watchdog       mocks.WatchdogInterface
+	// watchdogSafety, when set, owns the watchdog-safety machinery: the
+	// maintenance lifecycle (live disarm/re-arm), the fencing gate and
+	// the per-node reporting. Its FencingAllowed() is consulted by the
+	// fencing paths: while maintenance mode is active no self-initiated
+	// reboot of any kind happens.
+	watchdogSafety      *watchdogsafety.Manager
 	heartbeatDevice     mocks.BlockDeviceInterface // Device used for heartbeat messages
 	fenceDevice         mocks.BlockDeviceInterface // Device used for fence messages
 	heartbeatDevicePath string                     // Path to heartbeat device
@@ -762,6 +770,11 @@ func NewSBRAgentWithWatchdog(
 		return nil, fmt.Errorf("failed to initialize controller manager: %w", err)
 	}
 	sbrAgent.recorder = sbrAgent.controllerManager.GetEventRecorderFor("sbr-agent")
+	// Watchdog safety: share the event recorder so state transitions are
+	// evented on the node (disarm is loud).
+	if sbrAgent.watchdogSafety != nil {
+		sbrAgent.watchdogSafety.SetRecorder(sbrAgent.recorder)
+	}
 	if sbrAgent.recorder != nil && sbrAgent.recorderObject != nil {
 		sbrAgent.recorder.Eventf(
 			sbrAgent.recorderObject,
@@ -1578,6 +1591,23 @@ func (s *SBRAgent) Stop() error {
 	return nil
 }
 
+// SetWatchdogSafety wires the watchdog-safety manager (called by main
+// after the agent is constructed; must happen before Run).
+func (s *SBRAgent) SetWatchdogSafety(safety *watchdogsafety.Manager) {
+	s.watchdogSafety = safety
+}
+
+// FencingAllowed reports whether self-initiated fencing may run: while
+// watchdog maintenance mode is active (watchdogMode=Disarmed) no watchdog
+// stop-petting and no forced reboot happens - the agent keeps petting and
+// the node stays up. Detection and reporting stay on.
+func (s *SBRAgent) FencingAllowed() bool {
+	if s.watchdogSafety != nil {
+		return s.watchdogSafety.FencingAllowed()
+	}
+	return true
+}
+
 // watchdogLoop continuously pets the watchdog to prevent system reset
 func (s *SBRAgent) watchdogLoop() {
 	ticker := time.NewTicker(s.petInterval)
@@ -1591,6 +1621,17 @@ func (s *SBRAgent) watchdogLoop() {
 			logger.Info("Watchdog loop stopping")
 			return
 		case <-ticker.C:
+			// Watchdog maintenance mode (watchdogMode=Disarmed): the
+			// fencing loop stands down completely - no stop-petting,
+			// no self-fence. The maintenance lifecycle owns the
+			// device now: it pets in nowayout-hold and has closed it
+			// when disarmed. Detection and reporting stay on
+			// (heartbeat/peer loops are unaffected).
+			if !s.FencingAllowed() {
+				logger.V(1).Info("Watchdog maintenance mode: skipping fencing tick (lifecycle owns the device)")
+				continue
+			}
+
 			// Never pet the watchdog if self-fence has been detected
 			if s.isSelfFenceDetected() {
 				logger.Error(nil, "Self-fence detected - STOPPING watchdog petting to allow system reboot")
@@ -2288,6 +2329,16 @@ func (s *SBRAgent) executeSelfFencing(reason string) {
 		logger.Info("Detect-only mode: skipping self-fence", "reason", reason, "nodeName", s.nodeName)
 		return
 	}
+	// Fencing gate: maintenance mode means no self-initiated reboot of
+	// any kind. The remediation is effectively deferred; detection and
+	// reporting stay on. The watchdogLoop skips its ticks entirely in
+	// maintenance (the lifecycle owns the device) - this gate is the
+	// second line of defense for any other fencing path.
+	if !s.FencingAllowed() {
+		logger.Info("Watchdog maintenance mode: skipping self-fence (fencing suppressed)",
+			"reason", reason, "nodeName", s.nodeName)
+		return
+	}
 	s.recorder.Event(s.recorderObject, corev1.EventTypeWarning, EventReasonSelfFenceInitiated,
 		fmt.Sprintf("Self-fencing initiated on (%s, %d): %s", s.nodeName, s.nodeID, reason))
 	logger.Error(nil, "Self-fencing initiated",
@@ -2579,6 +2630,14 @@ func (s *SBRAgent) initializeControllerManager() error {
 		return fmt.Errorf("failed to add StorageBasedRemediation controller: %w", err)
 	}
 
+	// Watchdog safety: the config-CR watch (live disarm propagation - no
+	// DaemonSet roll, no restart) and the periodic per-node reporter.
+	if s.watchdogSafety != nil {
+		if err := s.watchdogSafety.SetupWithManager(mgr); err != nil {
+			return fmt.Errorf("failed to set up the watchdog-safety config watch: %w", err)
+		}
+	}
+
 	logger.Info("StorageBasedRemediation controller added to manager successfully")
 	return nil
 }
@@ -2738,6 +2797,17 @@ func runBlockInit(devicePath string, ioTimeout time.Duration, log logr.Logger) e
 	return blockformat.InitDevice(dev, deviceSize, ioBuffer, zeroBuffer, log)
 }
 
+// toSafetyDevice narrows the agent's watchdog to the watchdog-safety
+// surface. The concrete *watchdog.Watchdog implements it; no-op mocks
+// (detect-only, refused arming, disarmed startup) return nil - the safety
+// manager then reports only, with disarm requests as no-ops.
+func toSafetyDevice(wd mocks.WatchdogInterface) watchdogsafety.Device {
+	if device, ok := wd.(watchdogsafety.Device); ok {
+		return device
+	}
+	return nil
+}
+
 func main() {
 	flag.Parse()
 	MaxConsecutiveFailures = *maxConsecutiveFailuresFlag
@@ -2884,9 +2954,48 @@ func main() {
 	}
 
 	// Create SBR agent (hash mapping is always enabled)
+	//
+	// Watchdog safety: read the config CR BEFORE the watchdog is opened
+	// (an agent restarting while spec.watchdogMode=Disarmed stays
+	// disarmed; the nowayout policy gates arming). The probe itself is
+	// strictly read-only sysfs access and never opens the device.
+	startupSafetyConfig := watchdogsafety.ReadConfig(k8sClient, os.Getenv("POD_NAMESPACE"), *sbrConfigNameFlag)
+	startupProber := watchdoginfo.NewProber()
+	startupProbe := startupProber.ProbeNowayout(*watchdogPath)
+
+	// startupUnarmedBlocked is set when the arming gate deliberately
+	// leaves the node without a watchdog (Refuse policy on a nowayout or
+	// unknown-state device): the node runs detection-only by design.
+	startupUnarmedBlocked := false
+
 	var wd mocks.WatchdogInterface
 	if *detectOnlyMode {
 		logger.Info("Detect-only mode: using no-op watchdog (watchdog disarmed, no remediation)")
+		wd = mocks.NewMockWatchdog(*watchdogPath)
+	} else if !startupSafetyConfig.NowayoutPolicy.AllowsArming(startupProbe.Value) {
+		// watchdogNowayoutPolicy=Refuse on a nowayout (or unknown-state)
+		// device: never open it. SBR has no software-reboot fallback -
+		// the node is detection-only here by design.
+		logger.Info("watchdogNowayoutPolicy=Refuse and nowayout="+startupProbe.Value.String()+
+			": not opening the watchdog; the node runs detection-only",
+			"watchdogPath", *watchdogPath)
+		startupUnarmedBlocked = true
+		wd = mocks.NewMockWatchdog(*watchdogPath)
+	} else if startupSafetyConfig.Mode == watchdoginfo.ModeDisarmed &&
+		func() bool {
+			// Disarmed at startup: verify (read-only) whether a
+			// running nowayout device left by a previous agent must
+			// be adopted for hold petting.
+			verification := startupProber.VerifyDisarmed(*watchdogPath)
+			adopt := verification == watchdoginfo.DisarmStillActive ||
+				(verification == watchdoginfo.DisarmUnknown && startupProbe.Value == watchdoginfo.NowayoutTrue)
+			logger.Info("startup with watchdogMode=Disarmed: verified device state",
+				"verification", verification.String(), "adoptForHold", adopt)
+			return !adopt
+		}() {
+		// Nothing is running that needs petting: stay disarmed, never
+		// open the device (disarm never self-heals into re-arm).
+		logger.Info("watchdogMode=Disarmed at startup: not opening the watchdog (maintenance mode)")
 		wd = mocks.NewMockWatchdog(*watchdogPath)
 	} else {
 		realWd, err := watchdog.NewWithSoftdogFallback(*watchdogPath, logger)
@@ -2894,6 +3003,16 @@ func main() {
 			logger.Error(err, "Failed to initialize watchdog",
 				"watchdogPath", *watchdogPath)
 			os.Exit(1)
+		}
+		// Post-construction probe on the RESOLVED path (the softdog
+		// fallback target is probed too). If construction opened a
+		// nowayout device under a policy that would have refused, keep
+		// it: closing cannot stop it - the safety manager reports the
+		// nowayout finding and the disarm enters nowayout-hold.
+		resolvedProbe := realWd.ProbeNowayout(startupProber)
+		if resolvedProbe.Value != startupProbe.Value {
+			logger.Info("nowayout finding for the resolved device",
+				"resolvedPath", realWd.Path(), "nowayout", resolvedProbe.Value.String())
 		}
 		wd = realWd
 	}
@@ -2955,6 +3074,21 @@ func main() {
 			"nodeID", nodeIDValue)
 		os.Exit(1)
 	}
+
+	safetyMgr := watchdogsafety.New(watchdogsafety.Config{
+		NodeName:               nodeNameValue,
+		Namespace:              os.Getenv("POD_NAMESPACE"),
+		ConfigName:             *sbrConfigNameFlag,
+		Device:                 toSafetyDevice(wd),
+		DetectOnlyMode:         *detectOnlyMode,
+		UnarmedBlockedByPolicy: startupUnarmedBlocked,
+		Client:                 k8sClient,
+		Reader:                 k8sClient,
+		Logger:                 logger,
+		Prober:                 startupProber,
+		StartupConfig:          startupSafetyConfig,
+	})
+	sbrAgent.SetWatchdogSafety(safetyMgr)
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)

@@ -47,12 +47,16 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"github.com/medik8s/common/pkg/watchdoginfo"
 	medik8sv1alpha1 "github.com/medik8s/storage-based-remediation/v5/api/v1alpha1"
 	"github.com/medik8s/storage-based-remediation/v5/internal/agent"
 	"github.com/medik8s/storage-based-remediation/v5/internal/retry"
+	"github.com/medik8s/storage-based-remediation/v5/internal/watchdogsafety"
 )
 
 // Event types and reasons for StorageBasedRemediationConfig controller
@@ -990,11 +994,145 @@ func (r *StorageBasedRemediationConfigReconciler) Reconcile(ctx context.Context,
 		"operation", "reconcile-complete",
 		"daemonset.name", actualDaemonSet.Name)
 
+	// Aggregate the agents' per-node watchdog reports into the config
+	// CR's status (strict completion semantics, shared with SNR via
+	// common/pkg/watchdoginfo). Requeue so reports aging past the
+	// freshness window downgrade the rollup even without further events.
+	requeueAfter, err := r.updateWatchdogStatus(ctx, &sbrConfig, logger)
+	if err != nil {
+		logger.Error(err, "Failed to update the watchdog status rollup",
+			"operation", "watchdog-status-update")
+		if r.isTransientKubernetesError(err) {
+			return ctrl.Result{RequeueAfter: InitialStorageBasedRemediationConfigRetryDelay}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if requeueAfter > 0 {
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	}
+
 	// Emit success event for StorageBasedRemediationConfig reconciliation
 	r.emitEventf(&sbrConfig, EventTypeNormal, ReasonStorageBasedRemediationConfigReconciled,
 		"StorageBasedRemediationConfig '%s' successfully reconciled", sbrConfig.Name)
 
 	return ctrl.Result{}, nil
+}
+
+// updateWatchdogStatus aggregates the agents' node reports into
+// status.watchdog and the Watchdogs* conditions. The strict computation is
+// shared with SNR (common/pkg/watchdoginfo.Aggregate) so both operators
+// report identical semantics. It returns a requeue interval for freshness
+// aging (a node going silent must downgrade the rollup without needing a
+// new event).
+func (r *StorageBasedRemediationConfigReconciler) updateWatchdogStatus(ctx context.Context, sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig, logger logr.Logger) (time.Duration, error) {
+	nodes := &corev1.NodeList{}
+	if err := r.List(ctx, nodes); err != nil {
+		return 0, fmt.Errorf("failed to list nodes for the watchdog rollup: %w", err)
+	}
+
+	reports := make([]watchdoginfo.NodeReport, 0, len(nodes.Items))
+	for i := range nodes.Items {
+		if report, ok := watchdogsafety.ParseNodeReport(&nodes.Items[i]); ok {
+			reports = append(reports, report)
+		}
+	}
+
+	desired := watchdoginfo.Mode(sbrConfig.Spec.GetWatchdogMode())
+	freshness := watchdogsafety.FreshnessWindow
+
+	// The rollup only engages when watchdog reporting is active (agent
+	// reports exist or a previous rollup was written): a cluster running
+	// pre-upgrade agents without the watchdog annotations behaves exactly
+	// as before - no conditions, no requeue.
+	if len(reports) == 0 && sbrConfig.Status.Watchdog == nil {
+		return 0, nil
+	}
+
+	rollup := watchdoginfo.Aggregate(desired, sbrConfig.Generation, reports, time.Now(), freshness)
+
+	newWatchdogStatus := &medik8sv1alpha1.StorageBasedRemediationConfigWatchdogStatus{
+		Mode:               sbrConfig.Spec.GetWatchdogMode(),
+		ObservedGeneration: sbrConfig.Generation,
+		Nodes: medik8sv1alpha1.StorageBasedRemediationConfigWatchdogNodeLists{
+			Armed:         rollup.Nodes.Armed,
+			Disarmed:      rollup.Nodes.Disarmed,
+			NowayoutHold:  rollup.Nodes.NowayoutHold,
+			ArmingBlocked: rollup.Nodes.ArmingBlocked,
+			Unknown:       rollup.Nodes.Unknown,
+			Stale:         rollup.Nodes.Stale,
+		},
+	}
+
+	if watchdogStatusEqual(sbrConfig.Status.Watchdog, newWatchdogStatus) &&
+		watchdogConditionsEqual(sbrConfig, rollup) {
+		// Nothing changed: skip the API write (and the condition
+		// lastTransitionTime churn).
+		return freshness / 2, nil
+	}
+
+	sbrConfig.Status.Watchdog = newWatchdogStatus
+	setSBRConfigCondition(sbrConfig, rollup.Disarmed)
+	setSBRConfigCondition(sbrConfig, rollup.Armed)
+	setSBRConfigCondition(sbrConfig, rollup.DisarmBlocked)
+	setSBRConfigCondition(sbrConfig, rollup.NowayoutDetected)
+
+	logger.Info("updating watchdog status rollup",
+		"mode", sbrConfig.Spec.GetWatchdogMode(),
+		"disarmed", rollup.Disarmed.Status, "disarmedReason", rollup.Disarmed.Reason,
+		"armed", rollup.Armed.Status, "armedReason", rollup.Armed.Reason,
+		"reports", len(reports))
+
+	if err := r.Status().Update(ctx, sbrConfig); err != nil {
+		return 0, err
+	}
+	return freshness / 2, nil
+}
+
+// setSBRConfigCondition writes one of the rollup conditions using the
+// config CR's SetCondition helper (ObservedGeneration tracked).
+func setSBRConfigCondition(sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig, condition metav1.Condition) {
+	sbrConfig.SetCondition(medik8sv1alpha1.SBRConfigConditionType(condition.Type), condition.Status, condition.Reason, condition.Message)
+}
+
+// watchdogStatusEqual compares the existing and freshly computed watchdog
+// status field by field (the node lists are slices, so == does not work).
+func watchdogStatusEqual(existing, next *medik8sv1alpha1.StorageBasedRemediationConfigWatchdogStatus) bool {
+	if existing == nil || next == nil {
+		return existing == next
+	}
+	return existing.Mode == next.Mode &&
+		existing.ObservedGeneration == next.ObservedGeneration &&
+		stringSlicesEqual(existing.Nodes.Armed, next.Nodes.Armed) &&
+		stringSlicesEqual(existing.Nodes.Disarmed, next.Nodes.Disarmed) &&
+		stringSlicesEqual(existing.Nodes.NowayoutHold, next.Nodes.NowayoutHold) &&
+		stringSlicesEqual(existing.Nodes.ArmingBlocked, next.Nodes.ArmingBlocked) &&
+		stringSlicesEqual(existing.Nodes.Unknown, next.Nodes.Unknown) &&
+		stringSlicesEqual(existing.Nodes.Stale, next.Nodes.Stale)
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// watchdogConditionsEqual reports whether the four rollup conditions are
+// already present on the status with the same status+reason+message (the
+// rollup is deterministic, so equality means nothing changed).
+func watchdogConditionsEqual(sbrConfig *medik8sv1alpha1.StorageBasedRemediationConfig, rollup watchdoginfo.Rollup) bool {
+	for _, next := range []metav1.Condition{rollup.Disarmed, rollup.Armed, rollup.DisarmBlocked, rollup.NowayoutDetected} {
+		current := sbrConfig.GetCondition(medik8sv1alpha1.SBRConfigConditionType(next.Type))
+		if current == nil || current.Status != next.Status || current.Reason != next.Reason || current.Message != next.Message {
+			return false
+		}
+	}
+	return true
 }
 
 // handleDeletion handles the cleanup when an StorageBasedRemediationConfig is being deleted
@@ -2084,6 +2222,50 @@ func (r *StorageBasedRemediationConfigReconciler) SetupWithManager(mgr ctrl.Mana
 
 	err := ctrl.NewControllerManagedBy(mgr).
 		For(&medik8sv1alpha1.StorageBasedRemediationConfig{}).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, nodeObj client.Object) []reconcile.Request {
+			// Any watchdog-report change on any node re-triggers the
+			// config-CR rollup (the predicate below filters to
+			// relevant ones). Nodes are cluster-scoped; map to every
+			// config CR (there is typically exactly one).
+			configs := &medik8sv1alpha1.StorageBasedRemediationConfigList{}
+			if err := r.List(ctx, configs); err != nil {
+				logger.Error(err, "failed to map a node event to config CRs")
+				return nil
+			}
+			requests := make([]reconcile.Request, 0, len(configs.Items))
+			for i := range configs.Items {
+				requests = append(requests, reconcile.Request{
+					NamespacedName: types.NamespacedName{
+						Name:      configs.Items[i].Name,
+						Namespace: configs.Items[i].Namespace,
+					},
+				})
+			}
+			return requests
+		}), builder.WithPredicates(
+			predicate.Funcs{
+				// Only reconcile on watchdog-report changes: the agents
+				// refresh their annotations every report interval, and
+				// node churn unrelated to watchdogs must not spam the
+				// config reconciler.
+				UpdateFunc: func(ev event.UpdateEvent) bool {
+					oldNode, oldOK := ev.ObjectOld.(*corev1.Node)
+					newNode, newOK := ev.ObjectNew.(*corev1.Node)
+					if !oldOK || !newOK {
+						return false
+					}
+					return watchdogReportChanged(oldNode, newNode)
+				},
+				CreateFunc: func(ev event.CreateEvent) bool {
+					node, ok := ev.Object.(*corev1.Node)
+					return ok && watchdogsafety.HasWatchdogReportNodeAnnotation(node)
+				},
+				DeleteFunc: func(ev event.DeleteEvent) bool {
+					node, ok := ev.Object.(*corev1.Node)
+					return ok && watchdogsafety.HasWatchdogReportNodeAnnotation(node)
+				},
+			},
+		)).
 		Owns(&appsv1.DaemonSet{}).
 		Owns(&corev1.PersistentVolumeClaim{}).
 		Owns(&batchv1.Job{}).
@@ -2100,4 +2282,22 @@ func (r *StorageBasedRemediationConfigReconciler) SetupWithManager(mgr ctrl.Mana
 
 	logger.Info("StorageBasedRemediationConfig controller setup completed successfully")
 	return nil
+}
+
+// watchdogReportChanged reports whether the agent-written watchdog report
+// annotations differ between two versions of a node.
+func watchdogReportChanged(oldNode, newNode *corev1.Node) bool {
+	keys := []string{
+		watchdogsafety.WatchdogStateAnnotation,
+		watchdogsafety.WatchdogNowayoutAnnotation,
+		watchdogsafety.WatchdogObservedGenerationAnnotation,
+		watchdogsafety.WatchdogReportTimeAnnotation,
+		watchdogsafety.WatchdogDisarmBlockedByAnnotation,
+	}
+	for _, key := range keys {
+		if oldNode.Annotations[key] != newNode.Annotations[key] {
+			return true
+		}
+	}
+	return false
 }

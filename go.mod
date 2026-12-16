@@ -129,3 +129,10 @@ require (
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v6 v6.3.2 // indirect
 )
+
+// TODO(watchdog-safety): replace with the tagged medik8s/common release
+// once pkg/watchdoginfo is tagged upstream after merge. Until then this
+// pins the watchdog-safety branch of the fork
+// (github.com/mpryc/common, branch watchdog-safety) - same flow as
+// pkg/boundary (go.mod replace on operator branches until tagged).
+replace github.com/medik8s/common => github.com/mpryc/common v1.17.1-0.20261217063948-0f107e4855b0

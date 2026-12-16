@@ -46,7 +46,40 @@ func (v *StorageBasedRemediationConfigValidator) ValidateCreate(ctx context.Cont
 	// For now, the validation logic is in the controller
 	sbrConfigLog.V(1).Info("Admission webhook validation passed", "name", sbrConfig.Name)
 
-	return nil, nil
+	return validateWatchdogSafety(sbrConfig), nil
+}
+
+// validateWatchdogSafety validates ONLY the new watchdog-safety fields and
+// returns their admission warnings. Per the design's compatibility
+// contract, webhook rules cover only the new fields; existing fields'
+// validation is never tightened.
+//
+// The fields themselves are enum-constrained by the CRD schema; this
+// function adds the human-facing Warning when a field requests a dangerous
+// posture (an admission Warning is the only enforceable acknowledgement -
+// the CSV and docs spell out the consequences).
+func validateWatchdogSafety(sbrConfig *StorageBasedRemediationConfig) admission.Warnings {
+	var warnings admission.Warnings
+
+	if policy := sbrConfig.Spec.WatchdogNowayoutPolicy; policy != nil &&
+		*policy == WatchdogNowayoutPolicyAllowNowayout {
+		warnings = append(warnings,
+			"watchdogNowayoutPolicy=AllowNowayout opts in to arming nowayout watchdogs. "+
+				"An armed nowayout device can never be stopped - not by the magic close, not by killing the agent: "+
+				"the node reboots unconditionally when the timeout expires if nothing pets it, and a disarm request "+
+				"puts it in nowayout-hold (petting forever, fencing suppressed). "+
+				"Only set AllowNowayout on nodes whose unconditional-reboot semantics you accept.")
+	}
+
+	if mode := sbrConfig.Spec.WatchdogMode; mode != nil && *mode == WatchdogModeDisarmed {
+		warnings = append(warnings,
+			"watchdogMode=Disarmed puts every agent into maintenance mode: detection and reporting stay on, "+
+				"but ALL self-initiated fencing (watchdog stop-petting and forced reboot) is suppressed until "+
+				"the mode is set back to Armed. Remediation CRs are deferred while disarmed; pause Node Healthcheck "+
+				"when disarming, and alert on a disarm active for more than 24h.")
+	}
+
+	return warnings
 }
 
 // ValidateUpdate implements webhook.Validator so a webhook will be registered for the type
@@ -73,7 +106,7 @@ func (v *StorageBasedRemediationConfigValidator) ValidateUpdate(
 	// For now, the validation logic is in the controller
 	sbrConfigLog.V(1).Info("Admission webhook validation passed", "name", sbrConfig.Name)
 
-	return nil, nil
+	return validateWatchdogSafety(sbrConfig), nil
 }
 
 // ValidateDelete implements webhook.Validator so a webhook will be registered for the type

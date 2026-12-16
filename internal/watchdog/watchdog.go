@@ -29,6 +29,7 @@ import (
 	"github.com/go-logr/logr"
 	"golang.org/x/sys/unix"
 
+	"github.com/medik8s/common/pkg/watchdoginfo"
 	"github.com/medik8s/storage-based-remediation/v5/internal/retry"
 )
 
@@ -346,13 +347,29 @@ func NewWithLogger(path string, logger logr.Logger) (*Watchdog, error) {
 		Logger:        logger.WithName("watchdog-retry"),
 	}
 
+	wd := &Watchdog{
+		path:        path,
+		isOpen:      false,
+		logger:      logger.WithName("watchdog").WithValues("path", path),
+		retryConfig: retryConfig,
+	}
+	if err := wd.open(); err != nil {
+		return nil, err
+	}
+	return wd, nil
+}
+
+// open (re)opens the device and starts the reboot countdown; the holder
+// must then pet it. Used at construction and by the watchdog-safety
+// maintenance lifecycle for re-arming after a disarm.
+func (w *Watchdog) open() error {
 	var fd int
 	var err error
 
 	// Retry watchdog opening for transient errors
 	ctx := context.Background()
-	err = retry.Do(ctx, retryConfig, "open watchdog device", func() error {
-		fd, err = unix.Open(path, unix.O_WRONLY, 0)
+	err = retry.Do(ctx, w.retryConfig, "open watchdog device", func() error {
+		fd, err = unix.Open(w.path, unix.O_WRONLY, 0)
 		if err != nil {
 			return retry.NewRetryableError(err, retry.IsTransientError(err), "open watchdog device")
 		}
@@ -360,16 +377,28 @@ func NewWithLogger(path string, logger logr.Logger) (*Watchdog, error) {
 	})
 
 	if err != nil {
-		return nil, fmt.Errorf("failed to open watchdog device at %s: %w", path, err)
+		return fmt.Errorf("failed to open watchdog device at %s: %w", w.path, err)
 	}
 
-	return &Watchdog{
-		fd:          fd,
-		path:        path,
-		isOpen:      true,
-		logger:      logger.WithName("watchdog").WithValues("path", path),
-		retryConfig: retryConfig,
-	}, nil
+	w.fd = fd
+	w.isOpen = true
+	return nil
+}
+
+// Open (re)opens a closed device (the re-arm path of the watchdog-safety
+// maintenance lifecycle). It is a no-op when already open.
+func (w *Watchdog) Open() error {
+	if w.IsOpen() {
+		return nil
+	}
+	return w.open()
+}
+
+// ProbeNowayout returns the sysfs-authoritative nowayout state of the
+// resolved device. The probe is strictly read-only (never opens the
+// device, RHWA-1068) and never caches: it re-reads sysfs every call.
+func (w *Watchdog) ProbeNowayout(prober *watchdoginfo.Prober) watchdoginfo.Nowayout {
+	return prober.ProbeNowayout(w.path)
 }
 
 // Pet resets the watchdog timer, preventing the system from being reset.

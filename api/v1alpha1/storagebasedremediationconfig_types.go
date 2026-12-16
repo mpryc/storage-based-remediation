@@ -71,6 +71,73 @@ const (
 	SBRConfigConditionSharedStorageReady SBRConfigConditionType = "SharedStorageReady"
 	// SBRConfigConditionReady indicates the overall readiness of the StorageBasedRemediationConfig
 	SBRConfigConditionReady SBRConfigConditionType = "Ready"
+	// SBRConfigConditionWatchdogsDisarmed is strict: True only when every applicable node
+	// reports a confirmed disarm for the current generation, within the freshness window.
+	// This is the pre-upgrade gate admins and automation wait on.
+	SBRConfigConditionWatchdogsDisarmed SBRConfigConditionType = "WatchdogsDisarmed"
+	// SBRConfigConditionWatchdogsArmed is the symmetric post-re-arm gate.
+	SBRConfigConditionWatchdogsArmed SBRConfigConditionType = "WatchdogsArmed"
+	// SBRConfigConditionWatchdogDisarmBlocked names the nodes (and remediation CRs)
+	// holding a disarm request back.
+	SBRConfigConditionWatchdogDisarmBlocked SBRConfigConditionType = "WatchdogDisarmBlocked"
+	// SBRConfigConditionWatchdogNowayoutDetected aggregates the per-node nowayout findings.
+	SBRConfigConditionWatchdogNowayoutDetected SBRConfigConditionType = "WatchdogNowayoutDetected"
+)
+
+// WatchdogModeType selects whether agents hold and pet their watchdogs
+// (fencing live) or run in maintenance mode (fencing suppressed).
+// +kubebuilder:validation:Enum=Armed;Disarmed
+type WatchdogModeType string
+
+const (
+	// WatchdogModeArmed is the default: agents hold and pet their
+	// watchdogs and fencing is live.
+	WatchdogModeArmed WatchdogModeType = "Armed"
+	// WatchdogModeDisarmed puts every agent into maintenance mode without
+	// restarting or evicting it: detection and reporting stay on, all
+	// self-initiated fencing (watchdog stop-petting AND forced reboot)
+	// is suppressed, and armed watchdogs are disarmed with a magic close.
+	// Agents read this field before opening any device, so an agent
+	// restarting while Disarmed stays disarmed. Re-arming is allowed at
+	// any time and only restores fencing.
+	WatchdogModeDisarmed WatchdogModeType = "Disarmed"
+)
+
+// WatchdogNowayoutPolicyType controls how agents arm a watchdog device
+// whose effective nowayout state was probed.
+// +kubebuilder:validation:Enum=WarnAndArm;Refuse;AllowNowayout
+type WatchdogNowayoutPolicyType string
+
+const (
+	// WatchdogNowayoutPolicyWarnAndArm arms regardless of the finding and
+	// warns loudly on every channel when nowayout is detected. This is
+	// the default and reproduces today's behavior exactly.
+	WatchdogNowayoutPolicyWarnAndArm WatchdogNowayoutPolicyType = "WarnAndArm"
+	// WatchdogNowayoutPolicyRefuse refuses to arm a nowayout (or
+	// unknown-state) device. SBR has no software-reboot fallback: the
+	// node becomes detection-only there (by design). Detection and
+	// reporting stay on.
+	WatchdogNowayoutPolicyRefuse WatchdogNowayoutPolicyType = "Refuse"
+	// WatchdogNowayoutPolicyAllowNowayout is the explicit, auditable
+	// opt-in to arm a nowayout device. An armed nowayout device can never
+	// be stopped: a disarm request puts it in nowayout-hold (petting
+	// forever, fencing suppressed) and only a node reboot clears it.
+	WatchdogNowayoutPolicyAllowNowayout WatchdogNowayoutPolicyType = "AllowNowayout"
+)
+
+// WatchdogDisarmPolicyType controls whether in-flight remediation may hold
+// a disarm request back.
+// +kubebuilder:validation:Enum=Block;AllowWithWarning
+type WatchdogDisarmPolicyType string
+
+const (
+	// WatchdogDisarmPolicyBlock is the default: before the magic close an
+	// agent checks for non-terminal StorageBasedRemediation CRs targeting
+	// its node and defers the disarm while any exist.
+	WatchdogDisarmPolicyBlock WatchdogDisarmPolicyType = "Block"
+	// WatchdogDisarmPolicyAllowWithWarning overrides the in-flight gate
+	// for emergencies (API outages where the gate cannot answer).
+	WatchdogDisarmPolicyAllowWithWarning WatchdogDisarmPolicyType = "AllowWithWarning"
 )
 
 // StorageBasedRemediationConfigSpec defines the desired state of StorageBasedRemediationConfig.
@@ -137,6 +204,76 @@ type StorageBasedRemediationConfigSpec struct {
 	// +kubebuilder:validation:Enum=Disabled;Enabled
 	// +optional
 	DetectOnlyMode *DetectOnlyModeType `json:"detectOnlyMode,omitempty"`
+
+	// WatchdogMode selects whether agents hold and pet their watchdogs (fencing live) or run in
+	// maintenance mode. When set to Disarmed, every agent on every node disarms IN PLACE - without
+	// restarting or evicting any agent - and suppresses all self-initiated fencing while detection
+	// and reporting stay on. Agents read this field before opening any device, so an agent
+	// restarting while Disarmed stays disarmed, and re-arming (setting Armed) is allowed at any
+	// time and only restores fencing.
+	// Changing this field does NOT roll the agent DaemonSet; agents watch the config CR. This is
+	// orthogonal to detectOnlyMode (a deployment-time property that rolls the DaemonSet): a
+	// detect-only agent never arms, so a disarm request is a reported no-op there.
+	// The pre-upgrade runbook becomes: patch watchdogMode=Disarmed, wait for the WatchdogsDisarmed
+	// condition, upgrade, patch back to Armed, wait for WatchdogsArmed.
+	// Absent means Armed (current behavior).
+	// +kubebuilder:validation:Enum=Armed;Disarmed
+	// +optional
+	WatchdogMode *WatchdogModeType `json:"watchdogMode,omitempty"`
+
+	// WatchdogNowayoutPolicy controls how agents arm a watchdog device whose effective nowayout
+	// state was probed. A nowayout watchdog can never be stopped once started (not by the magic
+	// close, not by killing the agent); if the agent is evicted on such a node the node reboots
+	// unconditionally when the timeout expires. The probe result is always detected and reported
+	// (node annotations, node condition, metrics, this CR's status); this policy only decides
+	// whether arming proceeds:
+	// - WarnAndArm (default; absent = today's behavior): arm and warn loudly on every channel.
+	// - Refuse: do not arm a nowayout (or unknown-state) device; the node becomes detection-only
+	//   there (SBR has no software-reboot fallback).
+	// - AllowNowayout: explicit opt-in to arm anyway (the admission webhook warns on set).
+	// +kubebuilder:validation:Enum=WarnAndArm;Refuse;AllowNowayout
+	// +optional
+	WatchdogNowayoutPolicy *WatchdogNowayoutPolicyType `json:"watchdogNowayoutPolicy,omitempty"`
+
+	// WatchdogDisarmPolicy controls whether in-flight remediation may hold a disarm request back.
+	// - Block (default): before disarming, an agent checks for non-terminal StorageBasedRemediation
+	//   CRs targeting its node and defers the disarm while any exist (reported via the
+	//   WatchdogDisarmBlocked condition).
+	// - AllowWithWarning: override the gate for emergencies (e.g. API outages where the gate
+	//   cannot answer).
+	// +kubebuilder:validation:Enum=Block;AllowWithWarning
+	// +optional
+	WatchdogDisarmPolicy *WatchdogDisarmPolicyType `json:"watchdogDisarmPolicy,omitempty"`
+}
+
+// GetWatchdogMode returns the effective watchdog mode, defaulting an absent
+// field to Armed (current behavior).
+func (s *StorageBasedRemediationConfigSpec) GetWatchdogMode() WatchdogModeType {
+	if s.WatchdogMode != nil && *s.WatchdogMode == WatchdogModeDisarmed {
+		return WatchdogModeDisarmed
+	}
+	return WatchdogModeArmed
+}
+
+// GetWatchdogNowayoutPolicy returns the effective nowayout policy,
+// defaulting an absent field to WarnAndArm (current behavior).
+func (s *StorageBasedRemediationConfigSpec) GetWatchdogNowayoutPolicy() WatchdogNowayoutPolicyType {
+	if s.WatchdogNowayoutPolicy != nil {
+		switch *s.WatchdogNowayoutPolicy {
+		case WatchdogNowayoutPolicyRefuse, WatchdogNowayoutPolicyAllowNowayout:
+			return *s.WatchdogNowayoutPolicy
+		}
+	}
+	return WatchdogNowayoutPolicyWarnAndArm
+}
+
+// GetWatchdogDisarmPolicy returns the effective disarm policy, defaulting
+// an absent field to Block.
+func (s *StorageBasedRemediationConfigSpec) GetWatchdogDisarmPolicy() WatchdogDisarmPolicyType {
+	if s.WatchdogDisarmPolicy != nil && *s.WatchdogDisarmPolicy == WatchdogDisarmPolicyAllowWithWarning {
+		return WatchdogDisarmPolicyAllowWithWarning
+	}
+	return WatchdogDisarmPolicyBlock
 }
 
 // GetDetectOnlyMode returns whether detect-only mode is enabled (default false).
@@ -336,6 +473,53 @@ type StorageValidationStatus struct {
 	Message string `json:"message,omitempty"`
 }
 
+// StorageBasedRemediationConfigWatchdogNodeLists groups node names by their
+// agent-reported watchdog state. Stale reports (wrong generation or past the
+// freshness window) are excluded from the state lists and tracked in Stale
+// so a strict rollup never mistakes missing data for success.
+type StorageBasedRemediationConfigWatchdogNodeLists struct {
+	// Armed lists nodes whose agent holds and pets the watchdog (fencing live).
+	// +optional
+	Armed []string `json:"armed,omitempty"`
+	// Disarmed lists nodes whose watchdog was verified stopped (sysfs
+	// state == "inactive") after watchdogMode=Disarmed was applied.
+	// +optional
+	Disarmed []string `json:"disarmed,omitempty"`
+	// NowayoutHold lists nodes whose armed nowayout watchdog could not be
+	// stopped: the agent pets it forever and fencing is suppressed. NOT a
+	// disarm - plan a controlled node reboot as part of the maintenance
+	// window.
+	// +optional
+	NowayoutHold []string `json:"nowayoutHold,omitempty"`
+	// ArmingBlocked lists nodes that run unarmed by design (nowayout
+	// detected under watchdogNowayoutPolicy: Refuse, or detect-only).
+	// +optional
+	ArmingBlocked []string `json:"armingBlocked,omitempty"`
+	// Unknown lists nodes whose watchdog state cannot be determined.
+	// +optional
+	Unknown []string `json:"unknown,omitempty"`
+	// Stale lists nodes whose reports are not generation-current within
+	// the freshness window. Treat the fencing state as unknown for them.
+	// +optional
+	Stale []string `json:"stale,omitempty"`
+}
+
+// StorageBasedRemediationConfigWatchdogStatus is the cluster-wide watchdog
+// rollup aggregated by the operator from the agents' node reports.
+type StorageBasedRemediationConfigWatchdogStatus struct {
+	// Mode is the last effected watchdog mode.
+	// +optional
+	Mode WatchdogModeType `json:"mode,omitempty"`
+	// ObservedGeneration is the config generation the per-node reports
+	// below refer to. Reports from an older generation never confirm a
+	// newer request.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// Nodes groups the node names by their current report state.
+	// +optional
+	Nodes StorageBasedRemediationConfigWatchdogNodeLists `json:"nodes,omitempty"`
+}
+
 // StorageBasedRemediationConfigStatus defines the observed state of StorageBasedRemediationConfig.
 type StorageBasedRemediationConfigStatus struct {
 	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
@@ -352,6 +536,13 @@ type StorageBasedRemediationConfigStatus struct {
 	// check and the concurrent write check).
 	// +optional
 	StorageValidation *StorageValidationStatus `json:"storageValidation,omitempty"`
+
+	// Watchdog aggregates the agents' per-node watchdog reports into the
+	// cluster-wide state admins and automation wait on. Written by the
+	// operator controller; the per-node truth is agent-owned (node
+	// annotations and the SBRWatchdogArmed node condition).
+	// +optional
+	Watchdog *StorageBasedRemediationConfigWatchdogStatus `json:"watchdog,omitempty"`
 }
 
 // +kubebuilder:object:root=true
