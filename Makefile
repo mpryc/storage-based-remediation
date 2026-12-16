@@ -109,7 +109,7 @@ generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and
 
 .PHONY: fmt
 fmt: goimports ## Run go goimports against code - goimports = go fmt + fixing imports.
-	$(GOIMPORTS) -w ./api ./cmd ./internal ./test ./tools/setup-shared-storage ./tools/validate-sbr-consistency ./tools/watchdog-demo
+	$(GOIMPORTS) -w ./api ./cmd ./config ./internal ./test ./tools/setup-shared-storage ./tools/validate-sbr-consistency ./tools/watchdog-demo
 
 .PHONY: vet
 vet: ## Run go vet against code.
@@ -130,6 +130,10 @@ go-verify: go-tidy go-vendor # Run go mod verify - verify dependencies have expe
 .PHONY: test-imports
 test-imports: sort-imports ## Check for sorted imports
 	$(SORT_IMPORTS) .
+
+.PHONY: test-webhook-manifests
+test-webhook-manifests: kustomize ## Check webhook deployment modes and the generated bundle.
+	KUSTOMIZE="$(KUSTOMIZE)" bash hack/verify-webhook-manifests.sh
 
 .PHONY: fix-imports
 fix-imports: sort-imports ## Sort imports
@@ -744,6 +748,8 @@ CSV ?= ./bundle/manifests/$(OPERATOR_NAME).clusterserviceversion.yaml
 bundle: manifests operator-sdk kustomize yq ## Generate OLM bundle manifests and metadata, then validate
 	cd config/manager && $(KUSTOMIZE) edit set image controller=$(IMG)
 	$(KUSTOMIZE) build config/manifests | envsubst '$$AGENT_IMG' | $(OPERATOR_SDK) generate bundle -q --manifests --metadata --overwrite --version $(VERSION) $(BUNDLE_METADATA_OPTS)
+	# OLM creates the Service, so the SDK cannot infer the deployment and ports from a Service input.
+	$(YQ) -i '.spec.install.spec.deployments[0].name as $$deployment | .spec.webhookdefinitions[] |= (.deploymentName = $$deployment | .containerPort = 443 | .targetPort = 9443)' $(CSV)
 	$(MAKE) bundle-validate
 
 .PHONY: bundle-validate
